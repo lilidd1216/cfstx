@@ -93,22 +93,22 @@ const proxyIPState = ref({
   seconds: 0,
 })
 
-// 自动同步：配置、密码（永不回显）、运行状态
+// 自动同步：配置、各面板待保存的密码（永不回显已保存的明文）、运行状态
 const autoSyncConfig = ref({
   enabled: false,
   dailyTime: '03:00',
-  panelUrl: '',
-  userAgent: '',
+  panels: [], // 每项：{ id, name, panelUrl, userAgent, hasPassword }
   filters: { speedTopN: 10, maxDelay: 0, countries: [], minSpeed: 0 },
 })
-const autoSyncPassword = ref('')
+// 面板 ID → 本次新输入的密码；保存成功后清空
+const autoSyncPasswords = ref({})
 const autoSyncStatus = ref({
   enabled: false, running: false, dailyTime: '03:00',
   nextRun: '', lastRun: '', lastStatus: 'never', lastError: '', lastWarn: '',
-  lastPushedCount: 0, lastPushed: [], hasPassword: false,
+  panels: [],
 })
 const autoSyncSaving = ref(false)
-const autoSyncTesting = ref(false)
+const autoSyncTestingId = ref('')
 const e2eFetching = ref(false)
 
 // 切换页面时回到顶部：从较长的页面切过来时，滚动位置不会残留
@@ -159,7 +159,7 @@ const pageMeta = {
   },
   autosync: {
     title: '自动同步',
-    desc: '定时测速优选 IP，并自动推送到 edgetunnel 面板的自定义订阅',
+    desc: '定时测速优选 IP，并自动推送到一个或多个 edgetunnel 面板的自定义订阅',
   },
 }
 
@@ -211,17 +211,73 @@ function normalizePanelUrl(u) {
 function normalizeAutoSyncConfig(c) {
   const cfg = c || {}
   const filters = cfg.filters || {}
+  const panels = Array.isArray(cfg.panels)
+    ? cfg.panels.map((p) => ({
+      id: p.id || '',
+      name: p.name || '',
+      panelUrl: normalizePanelUrl(p.panelUrl || ''),
+      userAgent: p.userAgent || '',
+      hasPassword: !!p.hasPassword,
+    }))
+    : []
   return {
     enabled: !!cfg.enabled,
     dailyTime: cfg.dailyTime || '03:00',
-    panelUrl: normalizePanelUrl(cfg.panelUrl || ''),
-    userAgent: cfg.userAgent || '',
+    panels,
     filters: {
       speedTopN: Number(filters.speedTopN) || 0,
       maxDelay: Number(filters.maxDelay) || 0,
       countries: Array.isArray(filters.countries) ? filters.countries : [],
       minSpeed: Number(filters.minSpeed) || 0,
     },
+  }
+}
+
+function normalizeAutoSyncStatus(st) {
+  const s = st || {}
+  const panels = Array.isArray(s.panels)
+    ? s.panels.map((p) => ({
+      id: p.id || '',
+      name: p.name || '',
+      panelUrl: p.panelUrl || '',
+      hasPassword: !!p.hasPassword,
+      lastRun: p.lastRun || '',
+      lastStatus: p.lastStatus || 'never',
+      lastError: p.lastError || '',
+      lastWarn: p.lastWarn || '',
+      lastPushedCount: Number(p.lastPushedCount) || 0,
+      lastPushed: Array.isArray(p.lastPushed) ? p.lastPushed : [],
+    }))
+    : []
+  return {
+    enabled: !!s.enabled,
+    running: !!s.running,
+    dailyTime: s.dailyTime || '03:00',
+    nextRun: s.nextRun || '',
+    lastRun: s.lastRun || '',
+    lastStatus: s.lastStatus || 'never',
+    lastError: s.lastError || '',
+    lastWarn: s.lastWarn || '',
+    panels,
+  }
+}
+
+// 只收集本次真正输入了内容的密码：留空表示不修改已保存的密码
+function pendingAutoSyncPasswords() {
+  const out = {}
+  for (const [id, pw] of Object.entries(autoSyncPasswords.value || {})) {
+    if (id && pw) out[id] = pw
+  }
+  return out
+}
+
+function panelDisplayName(panel) {
+  if (!panel) return '面板'
+  if (panel.name) return panel.name
+  try {
+    return new URL(panel.panelUrl).hostname || panel.panelUrl
+  } catch (_) {
+    return panel.panelUrl || '面板'
   }
 }
 
@@ -232,38 +288,71 @@ async function loadAutoSync() {
       httpGet('/api/autosync/status'),
     ])
     autoSyncConfig.value = normalizeAutoSyncConfig(cfg)
-    autoSyncStatus.value = { ...autoSyncStatus.value, ...st, hasPassword: !!cfg.hasPassword }
-    // 回填已保存的面板密码，重启后不用重新输入。
-    if (cfg.hasPassword) {
-      try {
-        const sec = await httpPost('/api/autosync/reveal', {})
-        if (sec?.password) autoSyncPassword.value = sec.password
-      } catch (_) { /* 忽略 */ }
-    }
+    autoSyncStatus.value = normalizeAutoSyncStatus(st)
+    // 密码不回显：已保存的密码只通过 hasPassword 标记展示，新输入的统一清空
+    autoSyncPasswords.value = {}
   } catch (_) {
     // 自动同步接口不可用时不影响其它页面
   }
 }
 
-// 在测试连接/自动获取前，把界面上的密码静默保存到本地，
-// 避免用户忘记点「保存设置」导致重启后丢失。
-async function persistAutoSyncPassword() {
-  if (!autoSyncPassword.value) return
+async function refreshAutoSyncStatus() {
   try {
-    await httpPost('/api/autosync/config', {
-      config: autoSyncConfig.value,
-      password: autoSyncPassword.value,
+    autoSyncStatus.value = normalizeAutoSyncStatus(await httpGet('/api/autosync/status'))
+  } catch (_) { /* 忽略，保留当前展示 */ }
+}
+
+function patchAutoSyncPanel(panelId, patch) {
+  if (!panelId) return
+  const list = [...(autoSyncStatus.value.panels || [])]
+  const idx = list.findIndex((p) => p.id === panelId)
+  if (idx >= 0) {
+    list[idx] = { ...list[idx], ...patch }
+  } else {
+    const cfgPanel = (autoSyncConfig.value.panels || []).find((p) => p.id === panelId) || {}
+    list.push({
+      id: panelId,
+      name: cfgPanel.name || '',
+      panelUrl: cfgPanel.panelUrl || '',
+      hasPassword: !!cfgPanel.hasPassword,
+      lastRun: '',
+      lastStatus: 'never',
+      lastError: '',
+      lastWarn: '',
+      lastPushedCount: 0,
+      lastPushed: [],
+      ...patch,
     })
-  } catch (_) { /* 保存失败不阻断后续操作 */ }
+  }
+  autoSyncStatus.value = { ...autoSyncStatus.value, panels: list }
+}
+
+// 在测试连接/自动获取前，把界面上新输入的密码静默保存到本地，
+// 避免用户忘记点「保存设置」导致重启后丢失。
+async function persistAutoSyncSecrets() {
+  const pending = pendingAutoSyncPasswords()
+  if (!Object.keys(pending).length) return
+  try {
+    const r = await httpPost('/api/autosync/config', {
+      config: autoSyncConfig.value,
+      passwords: pending,
+    })
+    for (const id of Object.keys(pending)) {
+      const p = (autoSyncConfig.value.panels || []).find((x) => x.id === id)
+      if (p) p.hasPassword = true
+      delete autoSyncPasswords.value[id]
+    }
+    if (r?.status) autoSyncStatus.value = normalizeAutoSyncStatus(r.status)
+  } catch (_) { /* 保存失败不阻断后续操作，请求里仍会带上刚输入的密码 */ }
 }
 
 async function saveAutoSync() {
   autoSyncSaving.value = true
   try {
-    const body = { config: autoSyncConfig.value, password: autoSyncPassword.value }
+    const body = { config: autoSyncConfig.value, passwords: pendingAutoSyncPasswords() }
     const r = await httpPost('/api/autosync/config', body)
-    autoSyncPassword.value = ''
-    if (r?.status) autoSyncStatus.value = { ...autoSyncStatus.value, ...r.status }
+    autoSyncPasswords.value = {}
+    if (r?.status) autoSyncStatus.value = normalizeAutoSyncStatus(r.status)
     await loadAutoSync()
     toast('自动同步设置已保存', 'success')
   } catch (e) {
@@ -274,11 +363,18 @@ async function saveAutoSync() {
 }
 
 async function runAutoSyncNow() {
+  const pending = pendingAutoSyncPasswords()
   try {
     await httpPost('/api/autosync/run', {
       config: autoSyncConfig.value,
-      password: autoSyncPassword.value,
+      passwords: pending,
     })
+    // 后端已把当前配置与刚输入的密码保存到本地，这里同步一下界面上的"已保存"状态
+    for (const id of Object.keys(pending)) {
+      const p = (autoSyncConfig.value.panels || []).find((x) => x.id === id)
+      if (p) p.hasPassword = true
+      delete autoSyncPasswords.value[id]
+    }
     toast('已开始同步，测速进度可在「优选IP」页查看', 'info')
   } catch (e) {
     toast(String(e.message || e), 'error')
@@ -286,14 +382,22 @@ async function runAutoSyncNow() {
 }
 
 // 从 edgetunnel 面板读取 UUID / WS 路径并填入端到端凭据。
+// 多面板下取列表里的第一个面板；如该面板没填地址则提示先配置。
 async function fetchE2EFromPanel() {
+  const panel = (autoSyncConfig.value.panels || [])[0]
+  if (!panel || !String(panel.panelUrl || '').trim()) {
+    toast('请先在「自动同步」页填写 edgetunnel 面板地址', 'warning')
+    return
+  }
   e2eFetching.value = true
-  await persistAutoSyncPassword()
+  const typedPassword = autoSyncPasswords.value[panel.id] || ''
+  await persistAutoSyncSecrets()
   try {
     const r = await httpPost('/api/e2e/credentials/from-panel', {
-      panelUrl: autoSyncConfig.value.panelUrl,
-      userAgent: autoSyncConfig.value.userAgent,
-      password: autoSyncPassword.value,
+      panelId: panel.id,
+      panelUrl: panel.panelUrl,
+      userAgent: panel.userAgent,
+      password: typedPassword,
     })
     e2eSecrets.value = {
       uuid: r.uuid || '',
@@ -315,29 +419,29 @@ async function fetchE2EFromPanel() {
   }
 }
 
-async function testAutoSyncPanel() {
-  autoSyncTesting.value = true
-  await persistAutoSyncPassword()
+async function testAutoSyncPanel(panel) {
+  if (!panel) return
+  autoSyncTestingId.value = panel.id
+  const typedPassword = autoSyncPasswords.value[panel.id] || ''
+  await persistAutoSyncSecrets()
   try {
     const r = await httpPost('/api/autosync/test-panel', {
-      panelUrl: autoSyncConfig.value.panelUrl,
-      userAgent: autoSyncConfig.value.userAgent,
-      password: autoSyncPassword.value,
+      panelId: panel.id,
+      panelUrl: panel.panelUrl,
+      userAgent: panel.userAgent,
+      password: typedPassword,
     })
     const warnings = r?.readiness?.warnings || []
+    const label = panelDisplayName(panel)
     if (warnings.length) {
-      toast(warnings.join('；'), 'warning')
+      toast(`${label}：${warnings.join('；')}`, 'warning')
     } else {
-      toast('面板连接正常，优选订阅开关已就绪', 'success')
-    }
-    autoSyncStatus.value = {
-      ...autoSyncStatus.value,
-      lastWarn: warnings.join('；'),
+      toast(`${label}：面板连接正常，优选订阅开关已就绪`, 'success')
     }
   } catch (e) {
-    toast(String(e.message || e), 'error')
+    toast(`${panelDisplayName(panel)}：${String(e.message || e)}`, 'error')
   } finally {
-    autoSyncTesting.value = false
+    autoSyncTestingId.value = ''
   }
 }
 
@@ -984,7 +1088,14 @@ function handleEvent(event, data) {
       break
 
     // ---- 自动同步 ----
-    case 'autosync:started':
+    case 'autosync:started': {
+      // 服务端按保存后的配置运行（空地址行已被丢弃），这里只标记真正会参与的面板
+      const ids = (autoSyncConfig.value.panels || [])
+        .filter((p) => String(p.panelUrl || '').trim())
+        .map((p) => p.id)
+      for (const id of ids) {
+        patchAutoSyncPanel(id, { lastStatus: 'running', lastError: '', lastWarn: '' })
+      }
       autoSyncStatus.value = {
         ...autoSyncStatus.value,
         running: true,
@@ -993,14 +1104,22 @@ function handleEvent(event, data) {
         lastWarn: '',
       }
       break
-    case 'autosync:panel':
-      if (data?.readiness?.warnings?.length) {
-        autoSyncStatus.value = {
-          ...autoSyncStatus.value,
-          lastWarn: data.readiness.warnings.join('；'),
-        }
+    }
+    case 'autosync:panel': {
+      // 单个面板出结果就实时更新，不等整轮结束
+      if (!data?.panelId) break
+      const patch = {
+        lastRun: new Date().toISOString(),
+        lastStatus: data.status || 'never',
+        lastError: data.error || '',
+        lastWarn: data.warn || '',
       }
+      if (data.status === 'success' || data.status === 'warn') {
+        patch.lastPushedCount = data.pushed ?? 0
+      }
+      patchAutoSyncPanel(data.panelId, patch)
       break
+    }
     case 'autosync:skipped':
       autoSyncStatus.value = {
         ...autoSyncStatus.value,
@@ -1017,18 +1136,37 @@ function handleEvent(event, data) {
       }
       toast(data?.message || '自动同步失败', 'error')
       break
-    case 'autosync:finished':
+    case 'autosync:finished': {
       autoSyncStatus.value = {
         ...autoSyncStatus.value,
         running: false,
         lastStatus: data?.status || autoSyncStatus.value.lastStatus,
+        lastError: data?.error || '',
+        lastWarn: data?.warn || '',
         nextRun: data?.nextRun || autoSyncStatus.value.nextRun,
-        lastPushedCount: data?.pushed ?? autoSyncStatus.value.lastPushedCount,
       }
-      if (data?.status === 'success') {
-        toast(`自动同步完成，已推送 ${data.pushed} 个 IP`, 'success')
+      // 以服务端状态为准刷新各面板明细
+      refreshAutoSyncStatus()
+      const okPanels = data?.succeeded ?? 0
+      const failedPanels = data?.failed ?? 0
+      switch (data?.status) {
+        case 'success':
+          toast(`自动同步完成，已推送到 ${okPanels} 个面板`, 'success')
+          break
+        case 'warn':
+          toast(`自动同步完成，已推送到 ${okPanels} 个面板（有告警）`, 'warning')
+          break
+        case 'partial':
+          toast(`同步完成：成功 ${okPanels} 个面板，失败 ${failedPanels} 个面板`, 'warning')
+          break
+        case 'canceled':
+          toast('自动同步已取消', 'info')
+          break
+        default:
+          break
       }
       break
+    }
 
     // ---- 稳定性测试 ----
     case 'stability:start':
@@ -1468,10 +1606,10 @@ onBeforeUnmount(() => {
         <AutoSyncPanel
           v-else-if="currentPage === 'autosync'"
           v-model:config="autoSyncConfig"
-          v-model:password="autoSyncPassword"
+          v-model:passwords="autoSyncPasswords"
           :status="autoSyncStatus"
           :saving="autoSyncSaving"
-          :testing="autoSyncTesting"
+          :testing-id="autoSyncTestingId"
           @save="saveAutoSync"
           @run-now="runAutoSyncNow"
           @test-panel="testAutoSyncPanel"

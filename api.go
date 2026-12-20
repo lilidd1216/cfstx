@@ -160,42 +160,34 @@ func (a *API) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 	case path == "/api/e2e/credentials/from-panel" && r.Method == http.MethodPost:
 		// 从 edgetunnel 面板的 config.json 自动读取 UUID / WS 路径。
+		// 多面板后必须指定用哪个面板（panelId），不再隐式取"唯一的面板"。
 		var body struct {
+			PanelID   string `json:"panelId"`
 			PanelURL  string `json:"panelUrl"`
 			UserAgent string `json:"userAgent"`
 			Password  string `json:"password"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 
-		if body.PanelURL == "" || body.UserAgent == "" || body.Password == "" {
-			cfg := a.app.GetAutoSyncConfig()
-			if body.PanelURL == "" {
-				body.PanelURL = cfg.PanelURL
-			}
-			if body.UserAgent == "" {
-				body.UserAgent = cfg.UserAgent
-			}
-			if body.Password == "" {
-				body.Password = a.app.readPanelPassword()
-			}
-		}
-		if strings.TrimSpace(body.PanelURL) == "" {
+		panelURL, userAgent, panelPassword := a.app.resolveAutoSyncPanel(
+			body.PanelID, body.PanelURL, body.UserAgent, body.Password)
+		if strings.TrimSpace(panelURL) == "" {
 			writeError(w, http.StatusBadRequest, fmt.Errorf("请先在「自动同步」页填写 edgetunnel 面板地址"))
 			return
 		}
-		if body.Password == "" {
+		if panelPassword == "" {
 			writeError(w, http.StatusBadRequest, fmt.Errorf("请先在「自动同步」页填写面板管理员密码"))
 			return
 		}
 
-		client, err := task.NewPanelClient(body.PanelURL, body.UserAgent)
+		client, err := task.NewPanelClient(panelURL, userAgent)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
-		if err := client.Login(ctx, body.Password); err != nil {
+		if err := client.Login(ctx, panelPassword); err != nil {
 			writeError(w, http.StatusBadGateway, err)
 			return
 		}
@@ -516,15 +508,17 @@ func (a *API) handleAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, a.app.GetAutoSyncConfig())
 
 	case path == "/api/autosync/config" && r.Method == http.MethodPost:
+		// 密码不混进 config：passwords 是「面板 ID → 新密码」的映射，
+		// 留空或未出现的面板保持原密码不变。
 		var body struct {
-			Config   AutoSyncConfig `json:"config"`
-			Password string         `json:"password"`
+			Config    AutoSyncConfig    `json:"config"`
+			Passwords map[string]string `json:"passwords"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := a.app.SaveAutoSync(body.Config, body.Password); err != nil {
+		if err := a.app.SaveAutoSync(body.Config, body.Passwords); err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
@@ -534,19 +528,35 @@ func (a *API) handleAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, a.app.GetAutoSyncStatus())
 
 	case path == "/api/autosync/reveal" && r.Method == http.MethodPost:
-		// 仅供本机界面重启后回填密码，绑定在 127.0.0.1。
+		// 仅供本机界面按需回填某个面板的密码，绑定在 127.0.0.1。
+		// 多面板下不再主动把全部密码推给前端，未指定 id 时只在仅有一份密码时返回。
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, map[string]string{"password": a.app.readPanelPassword()})
+		var body struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		passwords := a.app.readPanelPasswords()
+		if id := strings.TrimSpace(body.ID); id != "" {
+			writeJSON(w, map[string]string{"password": passwords[id]})
+			return
+		}
+		if len(passwords) == 1 {
+			for _, pw := range passwords {
+				writeJSON(w, map[string]string{"password": pw})
+				return
+			}
+		}
+		writeJSON(w, map[string]string{"password": ""})
 
 	case path == "/api/autosync/run" && r.Method == http.MethodPost:
 		// 允许先应用界面上的当前配置，避免用户没点「保存」就点「立即同步」。
 		var body struct {
-			Config   *AutoSyncConfig `json:"config"`
-			Password string          `json:"password"`
+			Config    *AutoSyncConfig   `json:"config"`
+			Passwords map[string]string `json:"passwords"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if body.Config != nil {
-			if err := a.app.SaveAutoSync(*body.Config, body.Password); err != nil {
+			if err := a.app.SaveAutoSync(*body.Config, body.Passwords); err != nil {
 				writeError(w, http.StatusInternalServerError, err)
 				return
 			}
@@ -559,29 +569,17 @@ func (a *API) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 	case path == "/api/autosync/test-panel" && r.Method == http.MethodPost:
 		var body struct {
+			PanelID   string `json:"panelId"`
 			PanelURL  string `json:"panelUrl"`
 			UserAgent string `json:"userAgent"`
 			Password  string `json:"password"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		// 优先使用界面当前填写的内容，未填写时才回退到已保存配置，
+		// 优先使用界面当前填写的内容，未填写时才按面板 ID 回退到已保存配置，
 		// 这样用户不点「保存」也能先测试连接。
-		panelURL := strings.TrimSpace(body.PanelURL)
-		userAgent := strings.TrimSpace(body.UserAgent)
-		password := body.Password
-		if panelURL == "" || userAgent == "" || password == "" {
-			cfg := a.app.GetAutoSyncConfig()
-			if panelURL == "" {
-				panelURL = cfg.PanelURL
-			}
-			if userAgent == "" {
-				userAgent = cfg.UserAgent
-			}
-			if password == "" {
-				password = a.app.readPanelPassword()
-			}
-		}
-		if panelURL == "" {
+		panelURL, userAgent, password := a.app.resolveAutoSyncPanel(
+			body.PanelID, body.PanelURL, body.UserAgent, body.Password)
+		if strings.TrimSpace(panelURL) == "" {
 			writeError(w, http.StatusBadRequest, fmt.Errorf("尚未填写面板地址"))
 			return
 		}

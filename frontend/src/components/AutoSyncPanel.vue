@@ -1,47 +1,105 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { countryOptions } from '../constants/countries.js'
 
 const config = defineModel('config', { type: Object, required: true })
-// 面板密码单独走一个 model，与测速凭据一样不混进 config。
-const password = defineModel('password', { type: String, default: '' })
+// 面板 ID → 本次新输入的密码；已保存的密码不会回显到这里，留空表示不修改
+const passwords = defineModel('passwords', { type: Object, required: true })
 
 const props = defineProps({
   status: { type: Object, default: () => ({}) },
   saving: { type: Boolean, default: false },
-  testing: { type: Boolean, default: false },
+  testingId: { type: String, default: '' },
 })
 const emit = defineEmits(['save', 'run-now', 'test-panel'])
 
 const disabled = computed(() => !!props.status.running)
+const panels = computed(() => config.value.panels || [])
 
-const statusLabel = computed(() => {
-  switch (props.status.lastStatus) {
-    case 'running': return '运行中'
-    case 'success': return '上次成功'
-    case 'warn': return '上次成功（有告警）'
-    case 'skipped': return '上次跳过（无达标 IP）'
-    case 'busy': return '上次因任务占用跳过'
-    case 'error': return '上次失败'
-    case 'canceled': return '上次已取消'
+const EMPTY_PANEL_STATUS = {
+  lastStatus: 'never', lastRun: '', lastError: '', lastWarn: '',
+  lastPushedCount: 0, lastPushed: [],
+}
+const statusById = computed(() => {
+  const map = {}
+  for (const p of props.status.panels || []) map[p.id] = p
+  return map
+})
+function panelStatus(id) {
+  return statusById.value[id] || EMPTY_PANEL_STATUS
+}
+
+// 每个面板的"查看写入的 IP"展开状态
+const expanded = ref({})
+function togglePushed(id) {
+  expanded.value = { ...expanded.value, [id]: !expanded.value[id] }
+}
+
+function newPanelId() {
+  try {
+    if (globalThis.crypto?.randomUUID) {
+      return 'p' + globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+    }
+  } catch (_) { /* 忽略，退回时间戳 */ }
+  return 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
+}
+
+function addPanel() {
+  if (!Array.isArray(config.value.panels)) config.value.panels = []
+  config.value.panels.push({
+    id: newPanelId(),
+    name: '',
+    panelUrl: '',
+    userAgent: '',
+    hasPassword: false,
+  })
+}
+
+function removePanel(panel) {
+  const list = config.value.panels || []
+  const idx = list.findIndex((p) => p.id === panel.id)
+  if (idx >= 0) list.splice(idx, 1)
+  if (passwords.value) delete passwords.value[panel.id]
+  if (expanded.value[panel.id]) {
+    const next = { ...expanded.value }
+    delete next[panel.id]
+    expanded.value = next
+  }
+}
+
+function statusLabelFor(s) {
+  switch (s) {
+    case 'running': return '同步中'
+    case 'success': return '成功'
+    case 'warn': return '成功（有告警）'
+    case 'skipped': return '已跳过（无达标 IP）'
+    case 'busy': return '因任务占用跳过'
+    case 'partial': return '部分成功（有面板失败）'
+    case 'error': return '失败'
+    case 'canceled': return '已取消'
     default: return '尚未运行'
   }
-})
+}
 
-const statusColor = computed(() => {
-  switch (props.status.lastStatus) {
+function statusColorFor(s) {
+  switch (s) {
     case 'success': return 'success'
-    case 'warn': return 'warning'
+    case 'warn':
+    case 'partial': return 'warning'
     case 'skipped':
     case 'busy': return 'info'
     case 'error': return 'error'
     case 'running': return 'primary'
     default: return 'grey'
   }
-})
+}
 
-const passwordHint = computed(() =>
-  props.status.hasPassword ? '已保存，留空表示不修改' : '请输入面板管理员密码'
+const statusLabel = computed(() => statusLabelFor(props.status.lastStatus))
+const statusColor = computed(() => statusColorFor(props.status.lastStatus))
+
+// 上次整轮成功写入的面板数
+const pushedPanelCount = computed(() =>
+  (props.status.panels || []).filter((p) => p.lastStatus === 'success' || p.lastStatus === 'warn').length
 )
 
 function fmtTime(s) {
@@ -51,6 +109,10 @@ function fmtTime(s) {
   return d.toLocaleString()
 }
 
+function passwordHint(panel) {
+  return panel.hasPassword ? '已保存，留空表示不修改' : '请输入面板管理员密码'
+}
+
 function onSave() {
   emit('save')
 }
@@ -58,7 +120,7 @@ function onSave() {
 
 <template>
   <div class="autosync">
-    <!-- 状态 -->
+    <!-- 整轮状态 -->
     <v-card class="section" elevation="0">
       <div class="section-head">
         <v-icon size="18" color="primary">mdi-sync</v-icon>
@@ -77,8 +139,8 @@ function onSave() {
           <div class="status-value">{{ fmtTime(status.lastRun) }}</div>
         </div>
         <div class="status-item">
-          <div class="status-label">上次推送</div>
-          <div class="status-value">{{ status.lastPushedCount || 0 }} 个 IP</div>
+          <div class="status-label">上次写入成功的面板</div>
+          <div class="status-value">{{ pushedPanelCount }} / {{ (status.panels || []).length }} 个</div>
         </div>
       </div>
 
@@ -90,7 +152,7 @@ function onSave() {
         class="mt-4"
       >{{ status.lastError }}</v-alert>
       <v-alert
-        v-else-if="status.lastWarn"
+        v-if="status.lastWarn"
         type="warning"
         variant="tonal"
         density="compact"
@@ -98,64 +160,170 @@ function onSave() {
       >{{ status.lastWarn }}</v-alert>
     </v-card>
 
-    <!-- 面板连接 -->
+    <!-- 面板列表 -->
     <v-card class="section" elevation="0">
       <div class="section-head">
         <v-icon size="18" color="primary">mdi-cloud-cog</v-icon>
         <span class="section-title">edgetunnel 面板</span>
-        <span class="section-desc">程序只写入 ADD.txt，不会修改面板其它配置</span>
+        <span class="section-desc">每次优选完成后，把同一批 IP 推送到下面每个面板的 ADD.txt，不修改其它配置</span>
       </div>
 
-      <v-row dense>
-        <v-col cols="12" md="7">
-          <v-text-field
-            v-model="config.panelUrl"
-            label="面板地址"
-            placeholder="https://fast2.example.com"
-            density="compact"
-            variant="outlined"
-            hide-details
-            prepend-inner-icon="mdi-web"
-          />
-        </v-col>
-        <v-col cols="12" md="5">
-          <v-text-field
-            v-model="password"
-            type="password"
-            label="管理员密码"
-            :placeholder="passwordHint"
-            density="compact"
-            variant="outlined"
-            hide-details
-            prepend-inner-icon="mdi-lock"
-            autocomplete="new-password"
-          />
-        </v-col>
-        <v-col cols="12" md="7">
-          <v-text-field
-            v-model="config.userAgent"
-            label="User-Agent"
-            placeholder="留空使用内置 UA"
-            density="compact"
-            variant="outlined"
-            hide-details
-            prepend-inner-icon="mdi-account-details"
-          />
-        </v-col>
-        <v-col cols="12" md="5" class="d-flex align-center">
+      <div v-if="!panels.length" class="empty-hint">
+        还没有添加面板。点击下方「添加面板」填写第一个 edgetunnel 面板，之后每次优选完成都会自动推送到这里的所有面板。
+      </div>
+
+      <div v-for="(panel, index) in panels" :key="panel.id" class="panel-item">
+        <div class="panel-head">
+          <v-icon size="16" color="primary">mdi-server-network</v-icon>
+          <span class="panel-title">面板 {{ index + 1 }}</span>
+          <span v-if="panel.name" class="panel-name">· {{ panel.name }}</span>
+          <v-chip
+            size="x-small"
+            :color="statusColorFor(panelStatus(panel.id).lastStatus)"
+            variant="flat"
+          >{{ statusLabelFor(panelStatus(panel.id).lastStatus) }}</v-chip>
+          <v-spacer />
           <v-btn
+            icon="mdi-delete-outline"
+            variant="text"
+            size="small"
+            color="error"
+            title="移除面板"
+            :disabled="disabled"
+            @click="removePanel(panel)"
+          />
+        </div>
+
+        <v-row dense>
+          <v-col cols="12" md="4">
+            <v-text-field
+              v-model="panel.name"
+              label="备注名称（可选）"
+              placeholder="例如：家里 / 公司"
+              density="compact"
+              variant="outlined"
+              hide-details
+              prepend-inner-icon="mdi-tag-outline"
+            />
+          </v-col>
+          <v-col cols="12" md="8">
+            <v-text-field
+              v-model="panel.panelUrl"
+              label="面板地址"
+              placeholder="https://fast2.example.com"
+              density="compact"
+              variant="outlined"
+              hide-details
+              prepend-inner-icon="mdi-web"
+            />
+          </v-col>
+          <v-col cols="12" md="7">
+            <v-text-field
+              v-model="panel.userAgent"
+              label="User-Agent"
+              placeholder="留空使用内置 UA"
+              density="compact"
+              variant="outlined"
+              hide-details
+              prepend-inner-icon="mdi-account-details"
+            />
+          </v-col>
+          <v-col cols="12" md="5">
+            <v-text-field
+              v-model="passwords[panel.id]"
+              type="password"
+              label="管理员密码"
+              :placeholder="passwordHint(panel)"
+              density="compact"
+              variant="outlined"
+              hide-details
+              prepend-inner-icon="mdi-lock"
+              autocomplete="new-password"
+            />
+          </v-col>
+          <v-col cols="12" class="panel-actions">
+            <v-btn
+              variant="tonal"
+              color="primary"
+              size="small"
+              :loading="testingId === panel.id"
+              :disabled="!panel.panelUrl || (!!testingId && testingId !== panel.id)"
+              @click="emit('test-panel', panel)"
+            >
+              测试连接
+            </v-btn>
+            <span class="panel-hint">
+              只填域名（如 https://fast2.example.com），不要带 /admin 路径。登录 cookie 与 User-Agent 绑定，UA 一般留空即可。
+            </span>
+          </v-col>
+        </v-row>
+
+        <!-- 该面板最近一次同步结果 -->
+        <div
+          v-if="panelStatus(panel.id).lastRun || panelStatus(panel.id).lastError || panelStatus(panel.id).lastWarn"
+          class="panel-result"
+        >
+          <div class="panel-result-meta">
+            <span v-if="panelStatus(panel.id).lastRun">上次运行：{{ fmtTime(panelStatus(panel.id).lastRun) }}</span>
+            <span v-if="panelStatus(panel.id).lastStatus === 'success' || panelStatus(panel.id).lastStatus === 'warn'">
+              本次写入 {{ panelStatus(panel.id).lastPushedCount }} 个 IP
+            </span>
+          </div>
+          <v-alert
+            v-if="panelStatus(panel.id).lastError"
+            type="error"
             variant="tonal"
-            color="primary"
-            :loading="testing"
-            :disabled="!config.panelUrl"
-            @click="emit('test-panel')"
+            density="compact"
+            class="mt-2"
+          >{{ panelStatus(panel.id).lastError }}</v-alert>
+          <v-alert
+            v-else-if="panelStatus(panel.id).lastWarn"
+            type="warning"
+            variant="tonal"
+            density="compact"
+            class="mt-2"
+          >{{ panelStatus(panel.id).lastWarn }}</v-alert>
+
+          <div
+            v-if="(panelStatus(panel.id).lastStatus === 'success' || panelStatus(panel.id).lastStatus === 'warn') && panelStatus(panel.id).lastPushed?.length"
+            class="pushed-block"
           >
-            测试面板连接
-          </v-btn>
-        </v-col>
-      </v-row>
-      <div class="hint">
-        只填域名（如 https://fast2.lds1216.ccwu.cc），不要带 /admin 路径。登录 cookie 与 User-Agent 绑定，UA 一般留空即可。
+            <v-btn variant="text" size="small" color="primary" @click="togglePushed(panel.id)">
+              {{ expanded[panel.id] ? '收起写入的 IP' : `查看写入的 ${panelStatus(panel.id).lastPushedCount} 个 IP` }}
+            </v-btn>
+            <v-table v-if="expanded[panel.id]" density="compact" class="pushed-table">
+              <thead>
+                <tr>
+                  <th>IP:端口</th>
+                  <th>地区</th>
+                  <th>速度</th>
+                  <th>延迟</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="item in panelStatus(panel.id).lastPushed" :key="`${item.ip}:${item.port}`">
+                  <td class="mono">{{ item.ip }}:{{ item.port }}</td>
+                  <td>{{ item.colo || '—' }}</td>
+                  <td>{{ item.speed ? item.speed.toFixed(2) + ' MB/s' : '—' }}</td>
+                  <td>{{ item.delay ? item.delay.toFixed(0) + ' ms' : '—' }}</td>
+                </tr>
+              </tbody>
+            </v-table>
+          </div>
+        </div>
+      </div>
+
+      <div class="add-row">
+        <v-btn
+          variant="outlined"
+          color="primary"
+          prepend-icon="mdi-plus"
+          :disabled="disabled"
+          @click="addPanel"
+        >
+          添加面板
+        </v-btn>
+        <span class="panel-hint">所有面板共用同一套定时设置与筛选条件；某个面板失败不会影响其它面板。</span>
       </div>
     </v-card>
 
@@ -188,7 +356,7 @@ function onSave() {
           />
         </v-col>
         <v-col cols="12" md="7">
-          <span class="run-hint">每天 {{ config.dailyTime || '03:00' }} 自动测速并推送一次</span>
+          <span class="run-hint">每天 {{ config.dailyTime || '03:00' }} 自动测速一次并推送到所有已配置面板</span>
         </v-col>
       </v-row>
 
@@ -201,7 +369,7 @@ function onSave() {
           variant="flat"
           color="primary"
           :loading="status.running"
-          :disabled="disabled || !config.panelUrl"
+          :disabled="disabled || !panels.length"
           @click="emit('run-now')"
         >
           <v-icon start>mdi-play</v-icon>
@@ -219,7 +387,7 @@ function onSave() {
       <div class="section-head">
         <v-icon size="18" color="primary">mdi-filter-variant</v-icon>
         <span class="section-title">推送筛选</span>
-        <span class="section-desc">多个条件可同时生效</span>
+        <span class="section-desc">多个条件可同时生效，选出的 IP 会推送到每个面板</span>
       </div>
 
       <v-row dense>
@@ -293,34 +461,6 @@ function onSave() {
         未设置速度 Top N，将推送全部达标的 IP（最多 200 个）。
       </v-alert>
     </v-card>
-
-    <!-- 上次推送 -->
-    <v-card v-if="status.lastPushed?.length" class="section" elevation="0">
-      <div class="section-head">
-        <v-icon size="18" color="primary">mdi-format-list-numbered</v-icon>
-        <span class="section-title">上次推送的 IP</span>
-        <span class="section-desc">共 {{ status.lastPushed.length }} 个</span>
-      </div>
-
-      <v-table density="compact" class="pushed-table">
-        <thead>
-          <tr>
-            <th>IP:端口</th>
-            <th>地区</th>
-            <th>速度</th>
-            <th>延迟</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="item in status.lastPushed" :key="`${item.ip}:${item.port}`">
-            <td class="mono">{{ item.ip }}:{{ item.port }}</td>
-            <td>{{ item.colo || '—' }}</td>
-            <td>{{ item.speed ? item.speed.toFixed(2) + ' MB/s' : '—' }}</td>
-            <td>{{ item.delay ? item.delay.toFixed(0) + ' ms' : '—' }}</td>
-          </tr>
-        </tbody>
-      </v-table>
-    </v-card>
   </div>
 </template>
 
@@ -341,6 +481,7 @@ function onSave() {
   align-items: center;
   gap: 8px;
   margin-bottom: 14px;
+  flex-wrap: wrap;
 }
 .section-title {
   font-size: 15px;
@@ -366,6 +507,70 @@ function onSave() {
 .status-value {
   font-size: 14px;
   font-weight: 600;
+  margin-top: 4px;
+}
+.empty-hint {
+  font-size: 13px;
+  color: rgba(var(--v-theme-on-surface), 0.65);
+  line-height: 1.7;
+  padding: 12px 14px;
+  border: 1px dashed #2f2f3a;
+  border-radius: 8px;
+  margin-bottom: 12px;
+}
+.panel-item {
+  border: 1px solid #2a2a33;
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.panel-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+.panel-name {
+  font-size: 13px;
+  color: rgba(var(--v-theme-on-surface), 0.65);
+}
+.panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.panel-hint {
+  font-size: 12px;
+  color: rgba(var(--v-theme-on-surface), 0.6);
+  line-height: 1.6;
+}
+.panel-result {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #26262e;
+}
+.panel-result-meta {
+  display: flex;
+  gap: 20px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: rgba(var(--v-theme-on-surface), 0.65);
+}
+.pushed-block {
+  margin-top: 6px;
+}
+.add-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
   margin-top: 4px;
 }
 .hint {
